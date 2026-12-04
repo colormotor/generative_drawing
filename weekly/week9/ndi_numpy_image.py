@@ -8,40 +8,37 @@ pip install ndi-python
 '''
 
 from py5canvas import *
+
+
 import NDIlib as ndi
 import numpy as np
 from PIL import Image
 import time
 
-
 def setup_ndi(name="py5canvas NDI Sender"):
     """Initialize NDI for sending video frames once.
-    If you reload the script, it will not re-initialize NDI and keep the same sender.
-    The sender will be exposed as a global `ndi_send` variable.
+    The sender is stored on the NDIlib module (which stays cached in
+    sys.modules) so it survives sketch reloads: py5canvas re-creates the
+    sketch globals on every reload, and re-creating a sender with the same
+    name would fail (`send_create` returns None while the old sender with
+    that name is still alive).
     """
     print("Setting up NDI sender...")
-    global ndi_send
-    try:
-        ndi_send
-        return
-    except NameError:
+    if getattr(ndi, "_send", None) is None:
         if not ndi.initialize():
             print("Cannot initialize NDI")
             return
 
         send_settings = ndi.SendCreate()
         send_settings.ndi_name = name
-        ndi_send = ndi.send_create(send_settings)
+        ndi._send = ndi.send_create(send_settings)
 
-        if ndi_send is None:
+        if ndi._send is None:
             print("Could not initialize NDI sender")
 
 
 def send_ndi():
-    global ndi_send
-    try:
-        ndi_send
-    except NameError:
+    if getattr(ndi, "_send", None) is None:
         print("NDI sender not initialized")
         return
 
@@ -49,35 +46,34 @@ def send_ndi():
     video_frame = ndi.VideoFrameV2()
     video_frame.data = np.array(img, dtype=np.uint8)
     video_frame.FourCC = ndi.FOURCC_VIDEO_TYPE_RGBA
-    ndi.send_send_video_v2(ndi_send, video_frame)
+    ndi.send_send_video_v2(ndi._send, video_frame)
 
 
 def setup_ndi_receive(source_name=None, timeout_ms=10000):
     """Initialize NDI for receiving video frames once.
     If source_name is None, connects to the first available source.
-    The receiver will be exposed as a global `ndi_recv` variable.
+    Like the sender, the receiver and its source finder are stored on the
+    NDIlib module so they survive sketch reloads (keeping the source
+    connection alive instead of re-scanning on every reload).
     """
     print("Setting up NDI receiver...")
-    global ndi_recv, ndi_finder
-    try:
-        ndi_recv
-        return
-    except NameError:
+    if getattr(ndi, "_recv", None) is None:
         if not ndi.initialize():
             print("Cannot initialize NDI")
             return
 
-        ndi_finder = ndi.find_create_v2()
-        if ndi_finder is None:
+        if getattr(ndi, "_finder", None) is None:
+            ndi._finder = ndi.find_create_v2()
+        if ndi._finder is None:
             print("Could not initialize NDI finder")
             return
 
         source = None
         start_ms = time.time() * 1000
         while source is None:
-            if not ndi.find_wait_for_sources(ndi_finder, 1000):
+            if not ndi.find_wait_for_sources(ndi._finder, 1000):
                 continue
-            sources = ndi.find_get_current_sources(ndi_finder)
+            sources = ndi.find_get_current_sources(ndi._finder)
             if source_name is None:
                 if len(sources) > 0:
                     source = sources[0]
@@ -104,8 +100,8 @@ def setup_ndi_receive(source_name=None, timeout_ms=10000):
         recv_settings.allow_video_fields = True
         recv_settings.source_to_connect_to = source
 
-        ndi_recv = ndi.recv_create_v3(recv_settings)
-        if ndi_recv is None:
+        ndi._recv = ndi.recv_create_v3(recv_settings)
+        if ndi._recv is None:
             print("Could not initialize NDI receiver")
 
 
@@ -113,34 +109,28 @@ def receive_ndi():
     """Capture the latest NDI video frame and return it as a PIL Image.
     Returns None if no new frame is available or receiver is not initialized.
     """
-    global ndi_recv, ndi_received_frame
-    try:
-        ndi_recv
-    except NameError:
+    if getattr(ndi, "_recv", None) is None:
         print("NDI receiver not initialized")
         return None
 
-    t, v, a, m = ndi.recv_capture_v3(ndi_recv, 0)
+    t, v, a, m = ndi.recv_capture_v3(ndi._recv, 0)
 
     if t == ndi.FRAME_TYPE_VIDEO:
         if v is not None and v.data is not None:
             frame = Image.fromarray(v.data).convert('RGBA')
-            ndi.recv_free_video_v3(ndi_recv, v)
-            ndi_received_frame = frame
+            ndi.recv_free_video_v2(ndi._recv, v)
+            ndi._last_frame = frame  # Stored on `ndi` so it survives reloads
             return frame
         if v is not None:
-            ndi.recv_free_video_v3(ndi_recv, v)
+            ndi.recv_free_video_v2(ndi._recv, v)
     elif t == ndi.FRAME_TYPE_AUDIO:
         if a is not None:
-            ndi.recv_free_audio_v3(ndi_recv, a)
+            ndi.recv_free_audio_v3(ndi._recv, a)
     elif t == ndi.FRAME_TYPE_METADATA:
         if m is not None:
-            ndi.recv_free_metadata(ndi_recv, m)
+            ndi.recv_free_metadata(ndi._recv, m)
 
-    try:
-        return ndi_received_frame
-    except NameError:
-        return None
+    return getattr(ndi, "_last_frame", None)
 
 def parameters():
     return {'mode': 0,
